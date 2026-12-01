@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 
 import { ImcoreBridge } from "./client.js";
-import { injectMessages, type InjectOptions } from "./launch.js";
+import { injectMessages, isMessagesRunning, type InjectOptions } from "./launch.js";
 import type { ClientOptions } from "./types.js";
 
 export interface SuperviseOptions extends ClientOptions {
@@ -15,7 +15,8 @@ export interface SuperviseOptions extends ClientOptions {
   /**
    * How long to wait for an already-injected Messages.app to dial in before
    * relaunching it. Defaults to 8000, just over the injected side's 5s
-   * reconnect ceiling.
+   * reconnect ceiling. Not waited at all when Messages.app is not running:
+   * nothing is there to dial.
    */
   adoptTimeoutMs?: number;
   /** How long a relaunched Messages.app has to hand shake. Defaults to 30000. */
@@ -35,6 +36,11 @@ export interface SuperviseOptions extends ClientOptions {
   maxBackoffMs?: number;
   /** Replaces the injection step. For tests; defaults to {@link injectMessages}. */
   inject?: (options: InjectOptions) => Promise<void>;
+  /**
+   * Replaces the check for a running Messages.app. For tests; defaults to
+   * {@link isMessagesRunning}.
+   */
+  isRunning?: () => Promise<boolean>;
 }
 
 /**
@@ -67,6 +73,7 @@ export class Supervisor extends EventEmitter {
 
   private readonly options: SuperviseOptions;
   private readonly inject: (options: InjectOptions) => Promise<void>;
+  private readonly isRunning: () => Promise<boolean>;
   private readonly healthIntervalMs: number;
   private readonly healthTimeoutMs: number;
   private readonly healthFailureThreshold: number;
@@ -91,6 +98,7 @@ export class Supervisor extends EventEmitter {
     this.bridge = bridge;
     this.options = options;
     this.inject = options.inject ?? injectMessages;
+    this.isRunning = options.isRunning ?? isMessagesRunning;
     this.healthIntervalMs = options.healthIntervalMs ?? 30_000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 5_000;
     this.healthFailureThreshold = options.healthFailureThreshold ?? 2;
@@ -159,10 +167,30 @@ export class Supervisor extends EventEmitter {
 
   /** @internal Called by {@link supervise} once listeners are attached. */
   async start(): Promise<void> {
-    if (!(await this.waitForConnection(this.options.adoptTimeoutMs ?? 8_000))) {
-      await this.relaunch("no injected Messages.app dialled in");
+    const adopted = await this.adopt();
+    if (adopted !== "connected") {
+      await this.relaunch(
+        adopted === "absent"
+          ? "Messages.app was not running"
+          : "no injected Messages.app dialled in",
+      );
     }
     this.startProbing();
+  }
+
+  /**
+   * Waits for an already-injected Messages.app to dial in.
+   *
+   * A Messages that is not running will never dial, so that case answers
+   * "absent" at once. Waiting out the window for a process that does not
+   * exist put the whole of it on every start that followed a reboot, a crash
+   * or a quit.
+   */
+  private async adopt(): Promise<"connected" | "absent" | "silent"> {
+    if (this.bridge.isConnected) return "connected";
+    if (!(await this.isRunning()) && !this.bridge.isConnected) return "absent";
+    const adoptMs = this.options.adoptTimeoutMs ?? 8_000;
+    return (await this.waitForConnection(adoptMs)) ? "connected" : "silent";
   }
 
   private startProbing(): void {
@@ -224,10 +252,7 @@ export class Supervisor extends EventEmitter {
   }
 
   private async runCycle(reason: string, adoptFirst: boolean): Promise<void> {
-    if (adoptFirst) {
-      const adoptMs = this.options.adoptTimeoutMs ?? 8_000;
-      if (await this.waitForConnection(adoptMs)) return;
-    }
+    if (adoptFirst && (await this.adopt()) === "connected") return;
 
     for (let attempt = 1; !this.stopped; attempt += 1) {
       this.emit("relaunching", reason, attempt);
@@ -307,8 +332,8 @@ export class Supervisor extends EventEmitter {
  *
  * An already-injected Messages is adopted rather than restarted, so a host that
  * restarts often does not close the user's app each time it comes up. If
- * nothing dials in within `adoptTimeoutMs`, Messages is relaunched with the
- * dylib inserted.
+ * Messages is not running, or nothing dials in within `adoptTimeoutMs`, it is
+ * launched with the dylib inserted.
  *
  * ```ts
  * const supervisor = await supervise();

@@ -10,7 +10,8 @@
 //   * The bridge connects out; it does not listen. Messages.app is sandboxed
 //     with com.apple.security.network.client but without network.server, so
 //     bind() succeeds and listen() fails with EPERM. The client owns the
-//     socket and this side dials it, reconnecting with backoff.
+//     socket and this side dials it, again whenever the socket's directory
+//     changes and otherwise with backoff.
 #import "bridge.h"
 
 #include <pthread.h>
@@ -221,6 +222,13 @@ static int dial(NSString *path) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
 
+    // A write to a host that has hung up must fail, not raise SIGPIPE. The
+    // signal's default action ends the process, and this process is the
+    // user's Messages.app: a host that exited with one answer still unwritten
+    // took the whole app down with it.
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, [path fileSystemRepresentation], sizeof(addr.sun_path) - 1);
@@ -230,6 +238,55 @@ static int dial(NSString *path) {
         return -1;
     }
     return fd;
+}
+
+// A host announces itself by binding the socket, which changes the socket's
+// directory. Watching the directory lets the dial loop meet a new host as it
+// arrives instead of on its next timed attempt, which can be seconds away.
+
+static pthread_mutex_t gWakeLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gWake = PTHREAD_COND_INITIALIZER;
+static unsigned long gDirChanges = 0;
+static dispatch_source_t gDirSource;
+
+static void watch_socket_directory(NSString *socketPath) {
+    NSString *dir = [socketPath stringByDeletingLastPathComponent];
+    if (!dir.length) dir = @".";
+    int fd = open([dir fileSystemRepresentation], O_EVTONLY);
+    if (fd < 0) {
+        // Not fatal: the loop still dials on its timer.
+        IMBLog(@"cannot watch %@ (%s); dialling on the timer alone", dir, strerror(errno));
+        return;
+    }
+    gDirSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+                                        DISPATCH_VNODE_WRITE,
+                                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_event_handler(gDirSource, ^{
+        pthread_mutex_lock(&gWakeLock);
+        gDirChanges += 1;
+        pthread_cond_signal(&gWake);
+        pthread_mutex_unlock(&gWakeLock);
+    });
+    dispatch_resume(gDirSource);
+}
+
+static unsigned long directory_changes(void) {
+    pthread_mutex_lock(&gWakeLock);
+    unsigned long n = gDirChanges;
+    pthread_mutex_unlock(&gWakeLock);
+    return n;
+}
+
+/// Waits up to `usec`, or until the socket's directory changes. YES when it
+/// changed. `*seen` is the change count the caller last acted on.
+static BOOL wait_for_change(useconds_t usec, unsigned long *seen) {
+    struct timespec limit = { .tv_sec = usec / 1000000, .tv_nsec = (long)(usec % 1000000) * 1000 };
+    pthread_mutex_lock(&gWakeLock);
+    if (gDirChanges == *seen) pthread_cond_timedwait_relative_np(&gWake, &gWakeLock, &limit);
+    BOOL changed = gDirChanges != *seen;
+    *seen = gDirChanges;
+    pthread_mutex_unlock(&gWakeLock);
+    return changed;
 }
 
 static void *connect_thread(void *arg) {
@@ -246,17 +303,24 @@ static void *connect_thread(void *arg) {
     NSString *path = IMBSocketPath();
     IMBLog(@"IMCore ready; dialling %@ (pid %d)", path, getpid());
 
-    useconds_t backoff = 250000;                 // 0.25s, capped at 5s
+    const useconds_t firstBackoff = 250000;      // 0.25s, doubling to 5s
     const useconds_t maxBackoff = 5000000;
+    // bind() changes the directory a moment before listen() makes the socket
+    // answer, so a change is followed by quick attempts rather than by one.
+    const useconds_t afterChange = 20000;
+
+    watch_socket_directory(path);
+    useconds_t backoff = firstBackoff;
+    unsigned long seen = directory_changes();
 
     for (;;) {
         int fd = dial(path);
         if (fd < 0) {
-            usleep(backoff);
-            backoff = (backoff * 2 > maxBackoff) ? maxBackoff : backoff * 2;
+            if (wait_for_change(backoff, &seen)) backoff = afterChange;
+            else backoff = (backoff * 2 > maxBackoff) ? maxBackoff : backoff * 2;
             continue;
         }
-        backoff = 250000;
+        backoff = firstBackoff;
 
         pthread_mutex_lock(&gConnLock);
         gConnFD = fd;
@@ -285,6 +349,9 @@ static void *connect_thread(void *arg) {
         // that has died.
         IMBClearTypingIndicators();
         IMBLog(@"host disconnected; will redial");
+        // Whatever changed in the directory while that host was connected is
+        // not news about the next one.
+        seen = directory_changes();
     }
     return NULL;
 }
