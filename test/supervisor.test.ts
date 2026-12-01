@@ -145,10 +145,14 @@ async function superviseWith(
   stub: Stub,
   inject: (options: InjectOptions) => Promise<void>,
   overrides: Record<string, number> = {},
+  isRunning: () => Promise<boolean> = async () => true,
 ): Promise<Supervisor> {
   const supervisor = await supervise({
     socketPath: stub.socketPath,
     inject,
+    // Never the machine's real Messages.app: whether one happens to be open
+    // where the tests run must not decide what they see.
+    isRunning,
     adoptTimeoutMs: 150,
     launchTimeoutMs: 400,
     healthIntervalMs: 40,
@@ -172,6 +176,7 @@ test("an already-injected Messages is adopted rather than restarted", async () =
   const supervising = supervise({
     socketPath: stub.socketPath,
     inject,
+    isRunning: async () => true,
     adoptTimeoutMs: 1_000,
     healthIntervalMs: 0,
   });
@@ -193,6 +198,49 @@ test("Messages is relaunched when nothing dials in", async () => {
   await settle();
 
   expect(calls).toHaveLength(1);
+  expect(supervisor.isConnected).toBe(true);
+});
+
+test("a Messages that is not running is launched without waiting to adopt it", async () => {
+  // Nothing is there to dial in, so the adopt window would be spent on a
+  // process that does not exist: eight seconds, at its default, on every
+  // start after a reboot, a crash or a quit.
+  const stub = makeStub();
+  const { inject, calls } = fakeInject(stub);
+
+  const started = performance.now();
+  const supervisor = await superviseWith(
+    stub,
+    inject,
+    { adoptTimeoutMs: 3_000, healthIntervalMs: 0 },
+    async () => false,
+  );
+  const took = performance.now() - started;
+
+  expect(calls).toHaveLength(1);
+  expect(supervisor.isConnected).toBe(true);
+  expect(took).toBeLessThan(1_500);
+});
+
+test("a lost connection to a Messages that has exited is relaunched without the wait", async () => {
+  const stub = makeStub();
+  const { inject, calls } = fakeInject(stub);
+  const supervisor = await superviseWith(
+    stub,
+    inject,
+    { adoptTimeoutMs: 3_000, healthIntervalMs: 0 },
+    async () => false,
+  );
+  await settle();
+  expect(supervisor.isConnected).toBe(true);
+  const before = calls.length;
+
+  // The app is gone, not busy: its connection drops and nothing is running
+  // that could dial back in.
+  stub.drop();
+  await settle(400);
+
+  expect(calls.length).toBe(before + 1);
   expect(supervisor.isConnected).toBe(true);
 });
 
