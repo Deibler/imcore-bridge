@@ -50,11 +50,9 @@ afterEach(() => {
   cleanups = [];
 });
 
-function makeStub(): Stub {
-  const socketPath = join(
-    fs.mkdtempSync(join(os.tmpdir(), "imcore-test-")),
-    "bridge.sock",
-  );
+function makeStub(
+  socketPath = join(fs.mkdtempSync(join(os.tmpdir(), "imcore-test-")), "bridge.sock"),
+): Stub {
   const handled: Stub["handled"] = [];
   const overrides = new Map<string, Record<string, unknown>>();
   let socket: net.Socket | undefined;
@@ -1308,4 +1306,57 @@ test("a socket left behind by a dead host is reclaimed", async () => {
   await stub.connect();
   await new Promise((r) => setTimeout(r, 50));
   expect(second.isConnected).toBe(true);
+});
+
+/** Resolves once `check` holds, or rejects after `ms`. */
+async function until(check: () => boolean, ms = 3_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+test("a socket file deleted from under the host is bound again, and the open connection keeps working", async () => {
+  const stub = makeStub();
+  const bridge = await ImcoreBridge.listenOnly({ socketPath: stub.socketPath, socketCheckMs: 50 });
+  cleanups.push(() => void bridge.close());
+  const warnings: string[] = [];
+  bridge.on("warning", (w: string) => warnings.push(w));
+  await stub.connect();
+  await until(() => bridge.isConnected);
+
+  fs.unlinkSync(stub.socketPath);
+  await until(() => fs.existsSync(stub.socketPath));
+  expect(warnings.some((w) => w.includes("listening there again"))).toBe(true);
+
+  // The connection made before the file went is still served.
+  stub.respondWith("listChats", { ok: true, result: { chats: [] } });
+  expect(await bridge.listChats()).toEqual([]);
+
+  // And when Messages comes back, it can reach the host by name again.
+  stub.close();
+  await until(() => !bridge.isConnected);
+  await makeStub(stub.socketPath).connect();
+  await until(() => bridge.isConnected);
+});
+
+test("a path another host has taken since is left to it", async () => {
+  const stub = makeStub();
+  const bridge = await ImcoreBridge.listenOnly({ socketPath: stub.socketPath, socketCheckMs: 50 });
+  cleanups.push(() => void bridge.close());
+  const warnings: string[] = [];
+  bridge.on("warning", (w: string) => warnings.push(w));
+
+  // The file goes and, before this host looks, another one binds the path.
+  fs.unlinkSync(stub.socketPath);
+  const other = net.createServer(() => {});
+  cleanups.push(() => void other.close());
+  await new Promise<void>((resolve) => other.listen(stub.socketPath, () => resolve()));
+  const theirs = fs.statSync(stub.socketPath).ino;
+
+  await until(() => warnings.some((w) => w.includes("another process now serves")));
+  await new Promise((r) => setTimeout(r, 200));
+  expect(fs.statSync(stub.socketPath).ino).toBe(theirs);
+  expect(warnings.filter((w) => w.includes("another process now serves"))).toHaveLength(1);
 });

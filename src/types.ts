@@ -1062,4 +1062,9 @@ export interface ClientOptions {
   socketPath?: string;
   /** Per-request timeout in milliseconds. Defaults to 35000. */
   timeoutMs?: number;
+  /**
+   * How often a listening host checks that its socket file is still there,
+   * and binds again when it is not. Defaults to 10000; 0 turns it off.
+   */
+  socketCheckMs?: number;
 }

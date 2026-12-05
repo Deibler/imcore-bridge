@@ -171,3 +171,27 @@ test("a host that binds after a long absence is met as it arrives", async () => 
   expect(ending(app)).toBeNull();
   socket.destroy();
 }, 30_000);
+
+test("a Messages started after the socket file was deleted still reaches the host", async () => {
+  // Deleting the file leaves the host's server bound to an inode nothing can
+  // dial by name. The app already connected keeps its connection; the next
+  // one, after a relaunch, used to dial a missing path until the host
+  // restarted. The host now binds the path again.
+  const { ImcoreBridge } = await import("../src/client.js");
+  const socketPath = join(dir, "deleted.sock");
+  const bridge = await ImcoreBridge.listenOnly({ socketPath, socketCheckMs: 100 });
+  cleanups.push(() => void bridge.close());
+  const connected = () =>
+    new Promise<void>((resolve) => bridge.once("connected", () => resolve()));
+
+  const first = startApp(socketPath);
+  await connected();
+  fs.unlinkSync(socketPath);
+  await pause(500);
+  first.kill("SIGKILL");
+
+  const arrived = connected();
+  startApp(socketPath);
+  const reached = await Promise.race([arrived.then(() => true), pause(8_000).then(() => false)]);
+  expect(reached).toBe(true);
+}, 30_000);
