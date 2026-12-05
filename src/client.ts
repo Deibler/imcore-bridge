@@ -74,6 +74,18 @@ interface PendingCall {
 // idempotency key prevents a duplicate bubble, but not the extra contention).
 const DEFAULT_TIMEOUT_MS = 35_000;
 
+/** How often a listening host checks that its socket file is still there. */
+const DEFAULT_SOCKET_CHECK_MS = 10_000;
+
+/** The inode at a path, or undefined when nothing is there. */
+async function inodeAt(path: string): Promise<number | undefined> {
+  try {
+    return (await fs.promises.stat(path)).ino;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Talks to the code injected into Messages.app.
  *
@@ -84,8 +96,14 @@ const DEFAULT_TIMEOUT_MS = 35_000;
 export class ImcoreBridge extends EventEmitter {
   readonly socketPath: string;
   private readonly timeoutMs: number;
+  private readonly socketCheckMs: number;
 
   private server?: net.Server;
+  /** The inode this host's server is bound to. */
+  private boundInode?: number;
+  private socketCheck?: NodeJS.Timeout;
+  private rebinding = false;
+  private warnedTaken = false;
   private connection?: net.Socket;
   private buffer = "";
   private nextId = 1;
@@ -98,6 +116,7 @@ export class ImcoreBridge extends EventEmitter {
     super();
     this.socketPath = options.socketPath ?? defaultSocketPath();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.socketCheckMs = options.socketCheckMs ?? DEFAULT_SOCKET_CHECK_MS;
   }
 
   /**
@@ -160,9 +179,70 @@ export class ImcoreBridge extends EventEmitter {
       server.listen(this.socketPath, () => {
         fs.chmodSync(this.socketPath, 0o600);
         this.server = server;
+        this.boundInode = fs.statSync(this.socketPath).ino;
+        this.watchSocketFile();
         resolve();
       });
     });
+  }
+
+  private watchSocketFile(): void {
+    if (this.socketCheck || this.socketCheckMs <= 0) return;
+    this.socketCheck = setInterval(() => void this.checkSocketFile(), this.socketCheckMs);
+    this.socketCheck.unref?.();
+  }
+
+  /**
+   * Binds again when the socket file has gone from under this host.
+   *
+   * Deleting the file does not stop the server: it stays bound to an inode
+   * nothing can reach by name any more, and the connection already open keeps
+   * working, so nothing looks wrong. Once that connection drops, Messages
+   * dials a path with nothing behind it and every call fails until the host
+   * restarts. Whatever clears the folder (a cleaner, a container reset, a
+   * person tidying up) leaves no trace of having done it, so the path is
+   * checked instead.
+   */
+  private async checkSocketFile(): Promise<void> {
+    if (this.closed || this.rebinding) return;
+    const inode = await inodeAt(this.socketPath);
+    if (inode !== undefined && inode === this.boundInode) return;
+    this.rebinding = true;
+    try {
+      if (inode !== undefined && (await socketIsLive(this.socketPath))) {
+        // Another host has bound the path since. Closing this server would
+        // unlink its file, so it is left alone and said once.
+        if (!this.warnedTaken) {
+          this.warnedTaken = true;
+          this.emit(
+            "warning",
+            `another process now serves ${this.socketPath}; this host can no longer be reached`,
+          );
+        }
+        return;
+      }
+      // close() stops taking connections and unlinks the path; the connection
+      // already adopted is left as it is and keeps working. Not awaited: its
+      // callback waits for that connection to end.
+      this.server?.close();
+      this.server = undefined;
+      if (this.closed) return;
+      await this.listen();
+      if (this.closed) {
+        // Closed while binding: close() found no server to release.
+        await this.close();
+        return;
+      }
+      this.warnedTaken = false;
+      this.emit("warning", `the socket file ${this.socketPath} was gone; listening there again`);
+    } catch (error) {
+      this.emit(
+        "warning",
+        `could not listen again on ${this.socketPath}: ${(error as Error).message}`,
+      );
+    } finally {
+      this.rebinding = false;
+    }
   }
 
   private adopt(socket: net.Socket): void {
@@ -1061,6 +1141,8 @@ export class ImcoreBridge extends EventEmitter {
   /** Stops listening and releases the socket. */
   async close(): Promise<void> {
     this.closed = true;
+    if (this.socketCheck) clearInterval(this.socketCheck);
+    this.socketCheck = undefined;
     this.rejectPending(new BridgeUnavailableError("client closed", "bridge_unavailable"));
     this.capabilities = undefined;
     this.hostPid = undefined;
